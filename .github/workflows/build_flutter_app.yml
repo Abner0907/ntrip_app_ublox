@@ -1,0 +1,141 @@
+name: Build F9P NTRIP Flutter App (Android / Linux / Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Get dependencies & analyze
+        run: |
+          flutter pub get
+          flutter analyze
+
+      - name: Run unit tests
+        run: flutter test
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Prepare Android artifact
+        run: |
+          mkdir -p release_artifacts
+          cp build/app/outputs/flutter-apk/app-release.apk release_artifacts/f9p-ntrip-console-android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f9p-ntrip-console-android
+          path: release_artifacts/f9p-ntrip-console-android.apk
+
+  build_linux:
+    name: Build Linux x64 App
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Get dependencies & analyze
+        run: |
+          flutter pub get
+          flutter analyze
+
+      - name: Build Linux Release Bundle
+        run: flutter build linux --release
+
+      - name: Package Linux tar.gz
+        run: |
+          mkdir -p release_artifacts
+          tar -czf release_artifacts/f9p-ntrip-console-linux-x64.tar.gz -C build/linux/x64/release/bundle .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f9p-ntrip-console-linux-x64
+          path: release_artifacts/f9p-ntrip-console-linux-x64.tar.gz
+
+  build_windows:
+    name: Build Windows x64 App
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Get dependencies & analyze
+        run: |
+          flutter pub get
+          flutter analyze
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_artifacts | Out-Null
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath release_artifacts\f9p-ntrip-console-windows-x64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f9p-ntrip-console-windows-x64
+          path: release_artifacts/f9p-ntrip-console-windows-x64.zip
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [build_android, build_linux, build_windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_artifacts/*
+          generate_release_notes: true
