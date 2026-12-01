@@ -1,17 +1,25 @@
-# f9p_ntrip_console
+# ZED-F9P NTRIP Caster Console (`ntrip_app_ublox`)
 
-A new Flutter project.
+Cross-platform Flutter desktop & mobile console (**Android / Linux / Windows**) for monitoring and configuring the `f9p-ntrip-server` (`8002` WGS84 / `8003` CGCS2000 JSON API).
 
-## Getting Started
+## Features
+- **Live F9P & GNSS Telemetry**: Module/firmware info, FixType, satellite count, PDOP, live Lat/Lon/Alt, hAcc/vAcc, Survey-In & RTCM3 frame counters.
+- **External NTRIP (CORS) Continuous Correction**: Automatically uses the host device's network (Wi-Fi / 4G / Ethernet) to route CORS corrections to the F9P board with zero manual proxy configuration; persists last-entered credentials; stays connected until manual logout; one-click lock of converged RTK Fixed position as Fixed Base Station.
+- **Base Station & RTCM3 Configuration**: Switch between `RTCM33GRCE` / `RTCM33GRC`, `MSM4` / `MSM7`, GNSS constellations, baudrate, Survey-In, Locked Fixed Position, and Manual Custom Fixed Coordinates.
+- **Connected NTRIP Clients**: Live table of active rover connections and transfer statistics.
 
-This project is a starting point for a Flutter application.
+## Local Build (Linux x64)
+```bash
+flutter pub get
+flutter analyze
+flutter test
+flutter build linux --release
+# Run:
+./build/linux/x64/release/bundle/f9p_ntrip_console
+```
 
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## CI Releases (Android / Linux / Windows)
+GitHub Actions workflow `.github/workflows/build_flutter_app.yml` automatically builds:
+- `f9p-ntrip-console-android.apk`
+- `f9p-ntrip-console-linux-x64.tar.gz`
+- `f9p-ntrip-console-windows-x64.zip`
