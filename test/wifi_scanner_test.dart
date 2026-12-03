@@ -87,4 +87,34 @@ SSID 3 : Office_5G
     expect(open, contains('<authentication>open</authentication>'));
     expect(open, isNot(contains('<sharedKey>')));
   });
+
+  test('parseWpaCliScanResults strictly keeps only M2_* WPA2 with [WPS-PBC]', () {
+    const sample = '''
+Selected interface 'wlan0'
+bssid / frequency / signal level / flags / ssid
+14:5d:34:5c:6c:19\t5180\t-52\t[WPA2-PSK-CCMP][WPS-PBC][ESS]\tM2_3fd00033_000005
+aa:bb:cc:dd:ee:01\t2437\t-45\t[WPA2-PSK-CCMP][WPS][ESS]\tM2_NOT_IN_PBC
+aa:bb:cc:dd:ee:02\t2437\t-40\t[WPA2-PSK-CCMP][WPS-PBC][ESS]\tOther_Router_WPS
+aa:bb:cc:dd:ee:03\t2462\t-60\t[WPS-PBC][ESS]\tM2_OPEN_WPS
+''';
+    final list = WifiScannerService.parseWpaCliScanResults(sample);
+    expect(list.length, 1);
+    expect(list[0].ssid, 'M2_3fd00033_000005');
+    expect(list[0].bssid, '14:5D:34:5C:6C:19');
+    expect(list[0].rssiDbm, -52);
+    expect(list[0].channel, 36);
+    expect(list[0].bandLabel, '5 GHz');
+    expect(list[0].wpsPbcActive, isTrue);
+  });
+
+  test('parseNmApFlagsHasWpsPbc checks NM_802_11_AP_FLAGS_WPS_PBC (0x04)', () {
+    // 0x01 = PRIVACY only
+    expect(WifiScannerService.parseNmApFlagsHasWpsPbc('(<uint32 1>,)'), isFalse);
+    // 0x03 = PRIVACY | WPS (WPS supported, NOT actively in PBC)
+    expect(WifiScannerService.parseNmApFlagsHasWpsPbc('(<uint32 3>,)'), isFalse);
+    // 0x07 = PRIVACY | WPS | WPS_PBC (physical WPS button pressed)
+    expect(WifiScannerService.parseNmApFlagsHasWpsPbc('(<uint32 7>,)'), isTrue);
+    // 0x04 = WPS_PBC
+    expect(WifiScannerService.parseNmApFlagsHasWpsPbc('(<uint32 4>,)'), isTrue);
+  });
 }

@@ -1,11 +1,21 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../models/f9p_models.dart';
+import '../services/f9p_api_client.dart';
 import '../services/wifi_scanner_service.dart';
 import '../theme/app_theme.dart';
 
 class WifiScannerCard extends StatefulWidget {
-  const WifiScannerCard({super.key});
+  final F9pApiClient api;
+  final BoardWifiStatus? boardWifi;
+  final Future<void> Function() onRefreshStatus;
+
+  const WifiScannerCard({
+    super.key,
+    required this.api,
+    required this.boardWifi,
+    required this.onRefreshStatus,
+  });
 
   @override
   State<WifiScannerCard> createState() => _WifiScannerCardState();
@@ -13,40 +23,20 @@ class WifiScannerCard extends StatefulWidget {
 
 class _WifiScannerCardState extends State<WifiScannerCard> {
   final WifiScannerService _scanner = WifiScannerService();
-  final TextEditingController _filterCtrl = TextEditingController();
 
-  List<WifiNetworkInfo> _networks = [];
+  bool _isBusy = false;
   bool _isScanning = false;
-  bool _isConnecting = false;
-  String? _connectingBssid;
+  bool _hasScanned = false;
   bool _autoScan = false;
-  String _bandFilter = 'ALL'; // ALL, 2.4 GHz, 5 GHz
+  Timer? _autoScanTimer;
+  String? _bindingBssid;
   String? _errorMsg;
   DateTime? _lastScanAt;
-  Timer? _autoTimer;
-
-  String? _boundSsid;
-  String? _boundBssid;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadBoundWifi();
-  }
-
-  Future<void> _loadBoundWifi() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    setState(() {
-      _boundSsid = prefs.getString('bound_wifi_ssid');
-      _boundBssid = prefs.getString('bound_wifi_bssid');
-    });
-  }
+  List<WifiNetworkInfo> _networks = const [];
 
   @override
   void dispose() {
-    _autoTimer?.cancel();
-    _filterCtrl.dispose();
+    _autoScanTimer?.cancel();
     super.dispose();
   }
 
@@ -69,37 +59,50 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
     );
   }
 
-  void _toggleAutoScan(bool enabled) {
-    _autoTimer?.cancel();
-    setState(() => _autoScan = enabled);
-    if (enabled) {
-      _runScan();
-      _autoTimer = Timer.periodic(const Duration(seconds: 6), (_) {
-        if (!_isScanning && !_isConnecting) {
-          _runScan();
+  void _toggleAutoScan(bool enable) {
+    _autoScanTimer?.cancel();
+    _autoScanTimer = null;
+    setState(() => _autoScan = enable);
+    if (enable) {
+      _scanDevices(silent: true);
+      _autoScanTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+        if (!_isScanning && !_isBusy) {
+          _scanDevices(silent: true);
         }
       });
     }
   }
 
-  Future<void> _runScan() async {
+  Future<void> _scanDevices({bool silent = false}) async {
     if (_isScanning) return;
     setState(() {
       _isScanning = true;
       _errorMsg = null;
     });
     try {
-      final list = await _scanner.scan();
+      final results = await _scanner.scan();
       if (!mounted) return;
       setState(() {
-        _networks = list;
+        _networks = results;
+        _hasScanned = true;
         _lastScanAt = DateTime.now();
       });
+      if (!silent) {
+        _showSnack(
+          results.isEmpty
+              ? 'Scan finished: no WPS-ready M2_* (WPA2) devices found'
+              : 'Found ${results.length} M2_* (WPA2) device(s)',
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _errorMsg = e.toString().replaceFirst('Exception: ', '');
+        _errorMsg = e.toString();
+        _hasScanned = true;
       });
+      if (!silent) {
+        _showSnack('Wi-Fi scan failed: $e', isError: true);
+      }
     } finally {
       if (mounted) {
         setState(() => _isScanning = false);
@@ -107,188 +110,77 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
     }
   }
 
-  Future<void> _promptAndBindWifi(WifiNetworkInfo ap) async {
-    if (ap.ssid.isEmpty) {
-      _showSnack('Hidden networks without an SSID cannot be bound directly',
-          isError: true);
-      return;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final savedPass = prefs.getString('wifi_pass_${ap.ssid}') ?? '';
-    final passCtrl = TextEditingController(text: savedPass);
-    bool obscure = true;
-    bool bindBssid = true;
-    final needsPassword = ap.security.toUpperCase() != 'OPEN';
-
-    if (!mounted) {
-      passCtrl.dispose();
-      return;
-    }
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            return AlertDialog(
-              backgroundColor: AppColors.card,
-              title: Row(
-                children: [
-                  const Icon(Icons.wifi_lock, color: AppColors.accentCyan, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Bind & Connect: ${ap.displaySsid}',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ],
-              ),
-              content: SizedBox(
-                width: 380,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'BSSID: ${ap.bssid}\nBand: ${ap.bandLabel} · CH ${ap.channel}   |   Security: ${ap.security}',
-                      style: const TextStyle(
-                        color: AppColors.muted,
-                        fontSize: 12,
-                        fontFamily: 'monospace',
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    if (needsPassword) ...[
-                      TextField(
-                        controller: passCtrl,
-                        obscureText: obscure,
-                        autofocus: true,
-                        decoration: InputDecoration(
-                          labelText: 'Wi-Fi Password',
-                          suffixIcon: IconButton(
-                            icon: Icon(
-                              obscure ? Icons.visibility_off : Icons.visibility,
-                              size: 18,
-                            ),
-                            onPressed: () =>
-                                setDialogState(() => obscure = !obscure),
-                          ),
-                        ),
-                        onSubmitted: (_) => Navigator.of(ctx).pop(true),
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                    CheckboxListTile(
-                      value: bindBssid,
-                      contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      title: const Text(
-                        'Bind to exact BSSID (MAC address)',
-                        style: TextStyle(fontSize: 13),
-                      ),
-                      subtitle: const Text(
-                        'Ensures connection to this exact access point if multiple APs share the same SSID',
-                        style: TextStyle(fontSize: 11, color: AppColors.muted),
-                      ),
-                      onChanged: (v) =>
-                          setDialogState(() => bindBssid = v ?? true),
-                    ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(false),
-                  child: const Text('Cancel'),
-                ),
-                ElevatedButton.icon(
-                  onPressed: () => Navigator.of(ctx).pop(true),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                  ),
-                  icon: const Icon(Icons.link, size: 16),
-                  label: const Text('Bind & Connect'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-
-    final password = passCtrl.text;
-    passCtrl.dispose();
-
-    if (confirmed != true || !mounted) return;
-
+  Future<void> _wpsBindDevice(WifiNetworkInfo ap) async {
     setState(() {
-      _isConnecting = true;
-      _connectingBssid = ap.bssid;
+      _isBusy = true;
+      _bindingBssid = ap.bssid;
       _errorMsg = null;
     });
-
     try {
-      await _scanner.connect(
-        ap,
-        password: needsPassword ? password : '',
-        bindBssid: bindBssid,
-      );
-      if (needsPassword && password.isNotEmpty) {
-        await prefs.setString('wifi_pass_${ap.ssid}', password);
-      }
-      await prefs.setString('bound_wifi_ssid', ap.ssid);
-      await prefs.setString('bound_wifi_bssid', ap.bssid);
+      await _scanner.wpsBind(ap);
       if (!mounted) return;
-      setState(() {
-        _boundSsid = ap.ssid;
-        _boundBssid = ap.bssid;
-      });
-      _showSnack('Connected & bound to ${ap.ssid} (${ap.bssid})');
-      await _runScan();
+      _showSnack('WPS binding initiated for ${ap.displaySsid} (${ap.bssid})');
+      await Future.delayed(const Duration(seconds: 1));
+      await _scanDevices(silent: true);
+      await widget.onRefreshStatus();
     } catch (e) {
       if (!mounted) return;
-      final err = e.toString().replaceFirst('Exception: ', '');
-      setState(() => _errorMsg = err);
-      _showSnack('Connect failed: $err', isError: true);
+      setState(() => _errorMsg = e.toString());
+      _showSnack('WPS bind failed: $e', isError: true);
     } finally {
       if (mounted) {
         setState(() {
-          _isConnecting = false;
-          _connectingBssid = null;
+          _isBusy = false;
+          _bindingBssid = null;
         });
       }
     }
   }
 
-  Future<void> _disconnectWifi(String ssid) async {
+  Future<void> _disconnectDevice(WifiNetworkInfo ap) async {
     setState(() {
-      _isConnecting = true;
+      _isBusy = true;
       _errorMsg = null;
     });
     try {
-      await _scanner.disconnect(ssid);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('bound_wifi_ssid');
-      await prefs.remove('bound_wifi_bssid');
+      await _scanner.disconnect(ap.ssid);
       if (!mounted) return;
-      setState(() {
-        _boundSsid = null;
-        _boundBssid = null;
-      });
-      _showSnack('Disconnected from $ssid');
-      await _runScan();
+      _showSnack('Disconnected from ${ap.displaySsid}');
+      await _scanDevices(silent: true);
     } catch (e) {
       if (!mounted) return;
-      final err = e.toString().replaceFirst('Exception: ', '');
-      setState(() => _errorMsg = err);
-      _showSnack('Disconnect failed: $err', isError: true);
+      setState(() => _errorMsg = e.toString());
+      _showSnack('Disconnect failed: $e', isError: true);
     } finally {
       if (mounted) {
-        setState(() => _isConnecting = false);
+        setState(() => _isBusy = false);
+      }
+    }
+  }
+
+  Future<void> _clearBoardBinding() async {
+    setState(() {
+      _isBusy = true;
+      _errorMsg = null;
+    });
+    try {
+      final res = await widget.api.wifiAction('unbind');
+      if (!mounted) return;
+      if (res.ok) {
+        _showSnack('Cleared board Wi-Fi binding (board remains in STA Mode)');
+        await widget.onRefreshStatus();
+      } else {
+        final err = res.error ?? 'Unknown error';
+        setState(() => _errorMsg = err);
+        _showSnack(err, isError: true);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMsg = e.toString());
+      _showSnack('Request failed: $e', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _isBusy = false);
       }
     }
   }
@@ -307,7 +199,7 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
 
   Widget _badge(String text, Color color) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.18),
         border: Border.all(color: color),
@@ -320,30 +212,74 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
     );
   }
 
-  String _formatTime(DateTime dt) {
+  Widget _kvRow(String label, String value, {Color? valueColor}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: Color(0x66334155), width: 0.8)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 4,
+            child: Text(label,
+                style: const TextStyle(color: AppColors.muted, fontSize: 12.5)),
+          ),
+          Expanded(
+            flex: 6,
+            child: SelectableText(
+              value,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                color: valueColor ?? AppColors.text,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatScanTime(DateTime dt) {
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
   }
 
   @override
   Widget build(BuildContext context) {
-    final query = _filterCtrl.text.trim().toLowerCase();
-    final filtered = _networks.where((n) {
-      if (_bandFilter != 'ALL' && n.bandLabel != _bandFilter) {
-        return false;
+    final w = widget.boardWifi;
+    final bindActive = w?.bindModeActive ?? false;
+    final isBound = w?.bound ?? false;
+    final isConnecting = w?.wpsConnecting ?? false;
+
+    String modeBadge = 'WPS Scanner Ready';
+    Color modeColor = AppColors.accentCyan;
+    if (w != null) {
+      if (isConnecting) {
+        modeBadge = 'WPS Binding...';
+        modeColor = AppColors.warning;
+      } else if (bindActive) {
+        modeBadge = 'WPS Bind Mode (AP)';
+        modeColor = AppColors.accentCyan;
+      } else if (isBound) {
+        modeBadge = 'STA Mode (Bound)';
+        modeColor = AppColors.success;
+      } else {
+        modeBadge = 'STA Mode (Unbound)';
+        modeColor = AppColors.warning;
       }
-      if (query.isNotEmpty) {
-        return n.ssid.toLowerCase().contains(query) ||
-            n.bssid.toLowerCase().contains(query) ||
-            n.security.toLowerCase().contains(query);
-      }
-      return true;
-    }).toList();
+    }
 
     return Card(
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
-        side: const BorderSide(color: AppColors.border, width: 1),
+        side: BorderSide(
+          color: bindActive ? AppColors.accentCyan : AppColors.border,
+          width: 1,
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -352,11 +288,12 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
           children: [
             Row(
               children: [
-                const Icon(Icons.wifi_find, color: AppColors.accentCyan, size: 19),
+                const Icon(Icons.wifi_protected_setup,
+                    color: AppColors.accentCyan, size: 20),
                 const SizedBox(width: 8),
                 const Expanded(
                   child: Text(
-                    '7. Nearby M2_* Wi-Fi Devices (WPA2 Only)',
+                    '7. WPS Wi-Fi Scanner & Binding (M2_* WPA2)',
                     style: TextStyle(
                       color: Color(0xFF60A5FA),
                       fontSize: 15,
@@ -364,116 +301,111 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                     ),
                   ),
                 ),
-                _badge('${filtered.length} M2 APs', AppColors.accentCyan),
+                _badge(modeBadge, modeColor),
               ],
             ),
             const Divider(color: AppColors.border, height: 20),
+            const Text(
+              'Press the physical WPS button on the target board to enter WPS AP pairing mode. Then scan below to discover WPS-ready M2_* (WPA2) devices and click "WPS Bind" to pair and switch back to STA mode.',
+              style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+            ),
+            const SizedBox(height: 12),
 
-            if (_boundSsid != null && _boundSsid!.isNotEmpty) ...[
+            // Read-only Board Wi-Fi Status Box (when connected to board API)
+            if (w != null) ...[
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: AppColors.success.withValues(alpha: 0.12),
+                  color: AppColors.bg,
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppColors.success),
+                  border: Border.all(color: AppColors.border),
                 ),
-                child: Wrap(
-                  spacing: 10,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                child: Column(
                   children: [
-                    const Icon(Icons.link, color: AppColors.success, size: 17),
-                    Text(
-                      'Bound Wi-Fi: $_boundSsid (${_boundBssid ?? "-"})',
-                      style: const TextStyle(
-                        color: AppColors.success,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13,
-                      ),
+                    _kvRow('Board Wi-Fi Mode', w.mode, valueColor: modeColor),
+                    _kvRow(
+                      'Active SSID / BSSID',
+                      '${w.currentSsid.isEmpty ? "-" : w.currentSsid}${w.currentBssid.isNotEmpty ? " (${w.currentBssid})" : ""}',
                     ),
-                    OutlinedButton.icon(
-                      onPressed: _isConnecting
-                          ? null
-                          : () => _disconnectWifi(_boundSsid!),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.danger,
-                        side: const BorderSide(color: AppColors.danger),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      icon: const Icon(Icons.link_off, size: 14),
-                      label: const Text('Unbind / Disconnect',
-                          style: TextStyle(fontSize: 12)),
-                    ),
+                    if (w.currentRssiDbm != 0)
+                      _kvRow('STA Link Signal', '${w.currentRssiDbm} dBm',
+                          valueColor: AppColors.success),
+                    _kvRow('Status Message', w.stateMsg,
+                        valueColor: AppColors.accentCyan),
                   ],
                 ),
               ),
+              const SizedBox(height: 14),
             ],
 
+            // Scan & Control buttons (NO "Enter WPS Bind Mode" button — triggered by hardware button)
             Wrap(
               spacing: 10,
               runSpacing: 10,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 ElevatedButton.icon(
-                  onPressed: (_isScanning || _isConnecting) ? null : _runScan,
+                  onPressed: (_isScanning || _isBusy)
+                      ? null
+                      : () => _scanDevices(),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
+                    backgroundColor: AppColors.accentCyan,
+                    foregroundColor: AppColors.bg,
                   ),
                   icon: _isScanning
                       ? const SizedBox(
-                          width: 15,
-                          height: 15,
+                          width: 14,
+                          height: 14,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            color: Colors.white,
+                            color: AppColors.bg,
                           ),
                         )
                       : const Icon(Icons.radar, size: 17),
-                  label: Text(_isScanning ? 'Scanning...' : 'Scan Wi-Fi'),
-                ),
-                FilterChip(
-                  label: const Text('Auto-Scan (6s)', style: TextStyle(fontSize: 12)),
-                  selected: _autoScan,
-                  onSelected: _toggleAutoScan,
-                ),
-                ChoiceChip(
-                  label: const Text('All Bands', style: TextStyle(fontSize: 11.5)),
-                  selected: _bandFilter == 'ALL',
-                  onSelected: (_) => setState(() => _bandFilter = 'ALL'),
-                ),
-                ChoiceChip(
-                  label: const Text('2.4 GHz', style: TextStyle(fontSize: 11.5)),
-                  selected: _bandFilter == '2.4 GHz',
-                  onSelected: (_) => setState(() => _bandFilter = '2.4 GHz'),
-                ),
-                ChoiceChip(
-                  label: const Text('5 GHz', style: TextStyle(fontSize: 11.5)),
-                  selected: _bandFilter == '5 GHz',
-                  onSelected: (_) => setState(() => _bandFilter = '5 GHz'),
-                ),
-                SizedBox(
-                  width: 190,
-                  child: TextField(
-                    controller: _filterCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Filter SSID / BSSID',
-                      prefixIcon: Icon(Icons.search, size: 16),
-                    ),
-                    onChanged: (_) => setState(() {}),
+                  label: Text(
+                    _isScanning ? 'Scanning WPS...' : 'Scan WPS Devices',
                   ),
                 ),
+                FilterChip(
+                  selected: _autoScan,
+                  onSelected: _toggleAutoScan,
+                  avatar: Icon(
+                    _autoScan ? Icons.sync : Icons.sync_disabled,
+                    size: 16,
+                    color: _autoScan ? AppColors.accentCyan : AppColors.muted,
+                  ),
+                  label: const Text('Auto-Scan (6s)'),
+                  selectedColor: AppColors.accentCyan.withValues(alpha: 0.18),
+                  checkmarkColor: AppColors.accentCyan,
+                  side: BorderSide(
+                    color: _autoScan ? AppColors.accentCyan : AppColors.border,
+                  ),
+                ),
+                if (isBound)
+                  OutlinedButton.icon(
+                    onPressed: (_isBusy || isConnecting)
+                        ? null
+                        : _clearBoardBinding,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.danger,
+                      side: const BorderSide(color: AppColors.danger),
+                    ),
+                    icon: const Icon(Icons.link_off, size: 16),
+                    label: const Text('Clear Binding'),
+                  ),
                 if (_lastScanAt != null)
                   Text(
-                    'Last scan: ${_formatTime(_lastScanAt!)}',
-                    style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                    'Last scan: ${_formatScanTime(_lastScanAt!)} · ${_networks.length} found',
+                    style: const TextStyle(
+                      color: AppColors.muted,
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                    ),
                   ),
               ],
             ),
+
             if (_errorMsg != null) ...[
               const SizedBox(height: 12),
               Container(
@@ -490,16 +422,26 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                 ),
               ),
             ],
-            const SizedBox(height: 12),
-            if (filtered.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 20),
+            const SizedBox(height: 14),
+
+            // Scan results table
+            if (!_hasScanned)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 14),
                 child: Center(
                   child: Text(
-                    _lastScanAt == null
-                        ? 'Click "Scan Wi-Fi" to discover nearby M2_* (WPA2) devices'
-                        : 'No nearby M2_* (WPA2) Wi-Fi devices found',
-                    style: const TextStyle(color: AppColors.muted),
+                    'Press the physical WPS button on the target device, then click "Scan WPS Devices".',
+                    style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+                  ),
+                ),
+              )
+            else if (_networks.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 14),
+                child: Center(
+                  child: Text(
+                    'No WPS-ready M2_* (WPA2) devices found. Trigger the physical WPS button on the device and scan again.',
+                    style: TextStyle(color: AppColors.muted, fontSize: 12.5),
                   ),
                 ),
               )
@@ -523,61 +465,55 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                     DataColumn(label: Text('SSID')),
                     DataColumn(label: Text('BSSID (MAC)')),
                     DataColumn(label: Text('Band / Ch')),
-                    DataColumn(label: Text('Freq')),
-                    DataColumn(label: Text('Security')),
+                    DataColumn(label: Text('WPS / Security')),
                   ],
-                  rows: filtered.map((ap) {
+                  rows: _networks.map((ap) {
                     final sigColor = _signalColor(ap.signalPercent);
-                    final isThisConnecting =
-                        _isConnecting && _connectingBssid == ap.bssid;
-                    final isBoundThis =
-                        _boundBssid != null && _boundBssid == ap.bssid;
+                    final isThisBinding = _bindingBssid == ap.bssid;
                     return DataRow(
                       cells: [
                         DataCell(
                           ap.inUse
-                              ? OutlinedButton.icon(
-                                  onPressed: _isConnecting
-                                      ? null
-                                      : () => _disconnectWifi(ap.ssid),
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: AppColors.danger,
-                                    side: const BorderSide(color: AppColors.danger),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 10, vertical: 6),
-                                    visualDensity: VisualDensity.compact,
-                                  ),
-                                  icon: const Icon(Icons.link_off, size: 14),
-                                  label: const Text('Disconnect',
-                                      style: TextStyle(fontSize: 12)),
+                              ? Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _badge('Connected', AppColors.success),
+                                    const SizedBox(width: 6),
+                                    IconButton(
+                                      tooltip: 'Disconnect',
+                                      onPressed: _isBusy
+                                          ? null
+                                          : () => _disconnectDevice(ap),
+                                      icon: const Icon(Icons.link_off,
+                                          size: 16, color: AppColors.danger),
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                  ],
                                 )
                               : ElevatedButton.icon(
-                                  onPressed: (_isConnecting || ap.ssid.isEmpty)
+                                  onPressed: _isBusy
                                       ? null
-                                      : () => _promptAndBindWifi(ap),
+                                      : () => _wpsBindDevice(ap),
                                   style: ElevatedButton.styleFrom(
-                                    backgroundColor: isBoundThis
-                                        ? AppColors.success
-                                        : AppColors.primary,
-                                    foregroundColor: isBoundThis
-                                        ? AppColors.bg
-                                        : Colors.white,
+                                    backgroundColor: AppColors.success,
+                                    foregroundColor: AppColors.bg,
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 10, vertical: 6),
                                     visualDensity: VisualDensity.compact,
                                   ),
-                                  icon: isThisConnecting
+                                  icon: isThisBinding
                                       ? const SizedBox(
                                           width: 12,
                                           height: 12,
                                           child: CircularProgressIndicator(
                                             strokeWidth: 2,
-                                            color: Colors.white,
+                                            color: AppColors.bg,
                                           ),
                                         )
-                                      : const Icon(Icons.link, size: 14),
+                                      : const Icon(Icons.wifi_protected_setup,
+                                          size: 14),
                                   label: Text(
-                                    isThisConnecting ? 'Binding...' : 'Bind',
+                                    isThisBinding ? 'Binding...' : 'WPS Bind',
                                     style: const TextStyle(fontSize: 12),
                                   ),
                                 ),
@@ -600,37 +536,20 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                           ),
                         ),
                         DataCell(
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                ap.displaySsid,
-                                style: const TextStyle(
-                                  fontFamily: 'sans-serif',
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              if (ap.inUse) ...[
-                                const SizedBox(width: 6),
-                                _badge('Connected', AppColors.success),
-                              ] else if (isBoundThis) ...[
-                                const SizedBox(width: 6),
-                                _badge('Bound', AppColors.accentCyan),
-                              ],
-                            ],
+                          Text(
+                            ap.displaySsid,
+                            style: const TextStyle(
+                              fontFamily: 'sans-serif',
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                         DataCell(SelectableText(ap.bssid)),
                         DataCell(Text('${ap.bandLabel} · CH ${ap.channel}')),
-                        DataCell(Text(
-                            ap.frequencyMhz > 0 ? '${ap.frequencyMhz} MHz' : '-')),
                         DataCell(
-                          _badge(
-                            ap.security,
-                            ap.security == 'Open'
-                                ? AppColors.warning
-                                : AppColors.primary,
-                          ),
+                          ap.wpsPbcActive
+                              ? _badge('WPS-PBC Active', AppColors.success)
+                              : Text(ap.security),
                         ),
                       ],
                     );

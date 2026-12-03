@@ -10,6 +10,7 @@ class WifiNetworkInfo {
   final int frequencyMhz;
   final String security;
   final bool inUse;
+  final bool wpsPbcActive;
 
   const WifiNetworkInfo({
     required this.ssid,
@@ -20,6 +21,7 @@ class WifiNetworkInfo {
     required this.frequencyMhz,
     required this.security,
     required this.inUse,
+    this.wpsPbcActive = false,
   });
 
   String get displaySsid => ssid.isEmpty ? '<Hidden Network>' : ssid;
@@ -77,20 +79,36 @@ class WifiScannerService {
             frequencyMhz: (item['frequencyMhz'] as num?)?.toInt() ?? 0,
             security: (item['security'] ?? 'Open').toString(),
             inUse: item['inUse'] == true,
+            wpsPbcActive: item['wpsPbcActive'] == true,
           ));
         }
       }
     }
-    return _sortResults(results);
+    return _sortResults(results, requireWpsPbc: true);
   }
 
   Future<List<WifiNetworkInfo>> _scanLinux() async {
+    // 1. Prefer wpa_cli scan_results because it directly reports [WPS-PBC] active state
+    try {
+      await Process.run('wpa_cli', ['scan']);
+      await Future.delayed(const Duration(milliseconds: 600));
+      final wpaRes = await Process.run('wpa_cli', ['scan_results']);
+      if (wpaRes.exitCode == 0) {
+        final out = wpaRes.stdout.toString();
+        if (out.contains('bssid / frequency')) {
+          return parseWpaCliScanResults(out);
+        }
+      }
+    } catch (_) {}
+
+    // 2. NetworkManager nmcli + D-Bus AccessPoint.Flags (works without root on desktop Linux)
+    // NM_802_11_AP_FLAGS_WPS_PBC = 0x04 (Selected Registrar active)
     ProcessResult res = await Process.run(
       'nmcli',
       [
         '-t',
         '-f',
-        'SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY,IN-USE',
+        'SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY,IN-USE,DBUS-PATH',
         'dev',
         'wifi',
         'list',
@@ -104,7 +122,7 @@ class WifiScannerService {
         [
           '-t',
           '-f',
-          'SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY,IN-USE',
+          'SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY,IN-USE,DBUS-PATH',
           'dev',
           'wifi',
           'list',
@@ -118,7 +136,126 @@ class WifiScannerService {
       throw Exception(
           err.isEmpty ? 'nmcli failed with exit code ${res.exitCode}' : err);
     }
-    return parseNmcliOutput(res.stdout.toString());
+    return _parseNmcliWithDbusWpsPbc(res.stdout.toString());
+  }
+
+  /// Parse `gdbus ... Properties.Get ... AccessPoint Flags` output.
+  /// NM_802_11_AP_FLAGS_WPS_PBC == 0x04.
+  static bool parseNmApFlagsHasWpsPbc(String gdbusOutput) {
+    final m = RegExp(r'uint32\s+(\d+)').firstMatch(gdbusOutput);
+    if (m == null) return false;
+    final flags = int.tryParse(m.group(1)!) ?? 0;
+    return (flags & 0x04) != 0;
+  }
+
+  Future<List<WifiNetworkInfo>> _parseNmcliWithDbusWpsPbc(String output) async {
+    final splitRegex = RegExp(r'(?<!\\):');
+    final results = <WifiNetworkInfo>[];
+
+    for (final rawLine in output.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      final parts = line.split(splitRegex);
+      if (parts.length < 7) continue;
+
+      String unescape(String s) => s.replaceAll(r'\:', ':').trim();
+
+      final ssid = unescape(parts[0]);
+      final secRaw = unescape(parts[5]);
+      final security = (secRaw.isEmpty || secRaw == '--') ? 'Open' : secRaw;
+
+      // Fast pre-filter before querying D-Bus
+      if (!ssid.startsWith('M2_') || !security.toUpperCase().contains('WPA2')) {
+        continue;
+      }
+
+      final bssid = unescape(parts[1]).toUpperCase();
+      final signalPct = int.tryParse(unescape(parts[2])) ?? 0;
+      final channel = int.tryParse(unescape(parts[3])) ?? 0;
+      final freqStr = unescape(parts[4]).replaceAll(RegExp(r'[^0-9]'), '');
+      final freqMhz =
+          int.tryParse(freqStr) ?? WifiNetworkInfo.channelToFreqMhz(channel);
+      final inUse = unescape(parts[6]) == '*';
+      final dbusPath = parts.length >= 8 ? unescape(parts[7]) : '';
+
+      bool wpsPbcActive = false;
+      if (dbusPath.startsWith('/org/freedesktop/NetworkManager/AccessPoint/')) {
+        try {
+          final gRes = await Process.run('gdbus', [
+            'call',
+            '--system',
+            '--dest',
+            'org.freedesktop.NetworkManager',
+            '--object-path',
+            dbusPath,
+            '--method',
+            'org.freedesktop.DBus.Properties.Get',
+            'org.freedesktop.NetworkManager.AccessPoint',
+            'Flags',
+          ]);
+          if (gRes.exitCode == 0) {
+            wpsPbcActive = parseNmApFlagsHasWpsPbc(gRes.stdout.toString());
+          }
+        } catch (_) {}
+      }
+
+      results.add(WifiNetworkInfo(
+        ssid: ssid,
+        bssid: bssid,
+        rssiDbm: WifiNetworkInfo.percentToDbm(signalPct),
+        signalPercent: signalPct.clamp(0, 100),
+        channel: channel,
+        frequencyMhz: freqMhz,
+        security: wpsPbcActive ? 'WPA2 (WPS-PBC)' : security,
+        inUse: inUse,
+        wpsPbcActive: wpsPbcActive,
+      ));
+    }
+
+    return _sortResults(results, requireWpsPbc: true);
+  }
+
+  /// Parse `wpa_cli scan_results` — strictly keeps ONLY [WPS-PBC] + WPA2 + M2_*
+  static List<WifiNetworkInfo> parseWpaCliScanResults(String output) {
+    final results = <WifiNetworkInfo>[];
+    for (final rawLine in output.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty || line.startsWith('bssid') || line.startsWith('Selected')) {
+        continue;
+      }
+      final parts = line.split('\t');
+      if (parts.length < 5) continue;
+      final bssid = parts[0].trim().toUpperCase();
+      final freq = int.tryParse(parts[1].trim()) ?? 0;
+      final rssi = int.tryParse(parts[2].trim()) ?? -100;
+      final flags = parts[3].trim();
+      final ssid = parts.sublist(4).join('\t').trim();
+      final flagsUpper = flags.toUpperCase();
+      final wpsPbc = flagsUpper.contains('[WPS-PBC]');
+      final hasWpa2 = flagsUpper.contains('WPA2');
+      final pct = ((rssi + 100) * 2).clamp(0, 100);
+
+      results.add(WifiNetworkInfo(
+        ssid: ssid,
+        bssid: bssid,
+        rssiDbm: rssi,
+        signalPercent: pct,
+        channel: _freqToChannel(freq),
+        frequencyMhz: freq,
+        security: hasWpa2 ? (wpsPbc ? 'WPA2 (WPS-PBC)' : 'WPA2') : flags,
+        inUse: false,
+        wpsPbcActive: wpsPbc,
+      ));
+    }
+    return _sortResults(results, requireWpsPbc: true);
+  }
+
+  static int _freqToChannel(int freqMhz) {
+    if (freqMhz == 2484) return 14;
+    if (freqMhz >= 2412 && freqMhz <= 2472) return (freqMhz - 2407) ~/ 5;
+    if (freqMhz >= 5180 && freqMhz <= 5885) return (freqMhz - 5000) ~/ 5;
+    if (freqMhz >= 5955 && freqMhz <= 7115) return (freqMhz - 5950) ~/ 5;
+    return 0;
   }
 
   Future<List<WifiNetworkInfo>> _scanWindows() async {
@@ -386,13 +523,95 @@ class WifiScannerService {
 ''';
   }
 
+  Future<void> wpsBind(WifiNetworkInfo ap) async {
+    if (Platform.isLinux) {
+      // 1. Try direct wpa_cli wps_pbc (works when wpa_supplicant socket is accessible)
+      try {
+        final res = await Process.run('wpa_cli', ['wps_pbc', ap.bssid]);
+        if (res.exitCode == 0 && res.stdout.toString().contains('OK')) {
+          return;
+        }
+      } catch (_) {}
+
+      // 2. NetworkManager native passwordless WPS-PBC (wifi-sec.wps-method pbc, NO PSK)
+      final conName = 'wps_${ap.ssid}';
+      await Process.run('nmcli', ['connection', 'delete', conName]);
+      await Process.run('nmcli', ['connection', 'delete', ap.ssid]);
+
+      final addArgs = <String>[
+        'connection',
+        'add',
+        'type',
+        'wifi',
+        'con-name',
+        conName,
+        'ssid',
+        ap.ssid,
+        if (ap.bssid.isNotEmpty) ...['802-11-wireless.bssid', ap.bssid],
+        'wifi-sec.key-mgmt',
+        'wpa-psk',
+        'wifi-sec.wps-method',
+        'pbc',
+        // Temporary WPS AP on M2 board has no DHCP server and switches back to STA after pairing;
+        // link-local IPv4 + disabled IPv6 lets nmcli finish immediately once WPS-PBC 4-way handshake succeeds.
+        'ipv4.method',
+        'link-local',
+        'ipv6.method',
+        'disabled',
+        'connection.autoconnect',
+        'no',
+      ];
+      final addRes = await Process.run('nmcli', addArgs);
+      if (addRes.exitCode != 0) {
+        final msg = (addRes.stderr.toString().trim().isNotEmpty
+                ? addRes.stderr.toString()
+                : addRes.stdout.toString())
+            .trim();
+        throw Exception(
+            msg.isEmpty ? 'nmcli WPS profile add failed' : msg);
+      }
+
+      final upRes = await Process.run(
+        'nmcli',
+        ['--wait', '25', 'connection', 'up', conName],
+      );
+      if (upRes.exitCode != 0) {
+        // Check if WPS-PBC actually succeeded and saved credentials before AP switched back to STA
+        final checkRes = await Process.run(
+          'nmcli',
+          ['-s', '-g', '802-11-wireless-security.psk', 'connection', 'show', conName],
+        );
+        final savedPsk = checkRes.stdout.toString().trim();
+        if (checkRes.exitCode == 0 && savedPsk.isNotEmpty) {
+          return;
+        }
+        final msg = (upRes.stderr.toString().trim().isNotEmpty
+                ? upRes.stderr.toString()
+                : upRes.stdout.toString())
+            .trim();
+        throw Exception(
+            msg.isEmpty ? 'nmcli WPS-PBC bind failed (code ${upRes.exitCode})' : msg);
+      }
+      return;
+    }
+    // On Android / Windows, connect using SSID + BSSID
+    await connect(ap, password: '', bindBssid: true);
+  }
+
   static bool isTargetM2Wpa2(WifiNetworkInfo ap) {
     return ap.ssid.startsWith('M2_') &&
         ap.security.toUpperCase().contains('WPA2');
   }
 
-  static List<WifiNetworkInfo> _sortResults(List<WifiNetworkInfo> list) {
-    final filtered = list.where(isTargetM2Wpa2).toList();
+  static List<WifiNetworkInfo> _sortResults(
+    List<WifiNetworkInfo> list, {
+    bool requireWpsPbc = false,
+  }) {
+    final filtered = list.where((ap) {
+      if (!isTargetM2Wpa2(ap)) return false;
+      if (requireWpsPbc && !ap.wpsPbcActive) return false;
+      return true;
+    }).toList();
     filtered.sort((a, b) {
       if (a.inUse != b.inUse) return a.inUse ? -1 : 1;
       return b.rssiDbm.compareTo(a.rssiDbm);

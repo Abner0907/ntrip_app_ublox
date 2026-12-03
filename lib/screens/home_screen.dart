@@ -723,7 +723,11 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 16),
               _buildClientsCard(),
               const SizedBox(height: 16),
-              const WifiScannerCard(),
+              WifiScannerCard(
+                api: _api,
+                boardWifi: _snapshot?.wifi,
+                onRefreshStatus: _fetchStatus,
+              ),
             ],
           ),
         ),
@@ -761,9 +765,13 @@ class _HomeScreenState extends State<HomeScreen> {
         padding: const EdgeInsets.all(12),
         child: _buildClientsCard(),
       ),
-      const SingleChildScrollView(
-        padding: EdgeInsets.all(12),
-        child: WifiScannerCard(),
+      SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: WifiScannerCard(
+          api: _api,
+          boardWifi: _snapshot?.wifi,
+          onRefreshStatus: _fetchStatus,
+        ),
       ),
     ];
     return IndexedStack(index: _navIndex, children: pages);

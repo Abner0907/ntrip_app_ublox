@@ -105,6 +105,17 @@ class F9pApiClient {
     return _postJson('/api/ext_ntrip', {'action': 'lock_now'}, timeoutSeconds: 8);
   }
 
+  Future<ApiActionResult> wifiAction(
+    String action, {
+    String? bssid,
+    String? ssid,
+  }) async {
+    final payload = <String, dynamic>{'action': action};
+    if (bssid != null) payload['bssid'] = bssid;
+    if (ssid != null) payload['ssid'] = ssid;
+    return _postJson('/api/wifi', payload, timeoutSeconds: 12);
+  }
+
   Future<ApiActionResult> _postJson(
     String path,
     Map<String, dynamic> payload, {

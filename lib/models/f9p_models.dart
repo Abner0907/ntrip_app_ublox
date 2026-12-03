@@ -318,12 +318,105 @@ class NtripClientData {
   }
 }
 
+class BoardWpsAp {
+  final String ssid;
+  final String bssid;
+  final int rssiDbm;
+  final int signalPercent;
+  final int freqMhz;
+  final int channel;
+  final String security;
+  final bool wpsPbcActive;
+
+  const BoardWpsAp({
+    required this.ssid,
+    required this.bssid,
+    required this.rssiDbm,
+    required this.signalPercent,
+    required this.freqMhz,
+    required this.channel,
+    required this.security,
+    required this.wpsPbcActive,
+  });
+
+  factory BoardWpsAp.fromJson(Map<String, dynamic> j) {
+    return BoardWpsAp(
+      ssid: (j['ssid'] ?? '').toString(),
+      bssid: (j['bssid'] ?? '').toString().toUpperCase(),
+      rssiDbm: (j['rssi_dbm'] as num?)?.toInt() ?? -100,
+      signalPercent: (j['signal_percent'] as num?)?.toInt() ?? 0,
+      freqMhz: (j['freq_mhz'] as num?)?.toInt() ?? 0,
+      channel: (j['channel'] as num?)?.toInt() ?? 0,
+      security: (j['security'] ?? 'WPA2 (WPS)').toString(),
+      wpsPbcActive: j['wps_pbc_active'] == true,
+    );
+  }
+
+  String get bandLabel {
+    if (freqMhz >= 5925) return '6 GHz';
+    if (freqMhz >= 4900) return '5 GHz';
+    if (freqMhz >= 2400) return '2.4 GHz';
+    return '-';
+  }
+}
+
+class BoardWifiStatus {
+  final String mode; // AP, STA, CONNECTING, NONE
+  final bool bound;
+  final bool bindModeActive;
+  final bool wpsConnecting;
+  final String currentSsid;
+  final String currentBssid;
+  final int currentRssiDbm;
+  final String apSsid;
+  final String stateMsg;
+  final List<BoardWpsAp> wpsScanResults;
+
+  const BoardWifiStatus({
+    required this.mode,
+    required this.bound,
+    required this.bindModeActive,
+    required this.wpsConnecting,
+    required this.currentSsid,
+    required this.currentBssid,
+    required this.currentRssiDbm,
+    required this.apSsid,
+    required this.stateMsg,
+    required this.wpsScanResults,
+  });
+
+  factory BoardWifiStatus.fromJson(Map<String, dynamic> j) {
+    final rawList = j['wps_scan_results'];
+    final aps = <BoardWpsAp>[];
+    if (rawList is List) {
+      for (final item in rawList) {
+        if (item is Map<String, dynamic>) {
+          aps.add(BoardWpsAp.fromJson(item));
+        }
+      }
+    }
+    return BoardWifiStatus(
+      mode: (j['mode'] ?? 'AP').toString(),
+      bound: j['bound'] == true,
+      bindModeActive: j['bind_mode_active'] == true,
+      wpsConnecting: j['wps_connecting'] == true,
+      currentSsid: (j['current_ssid'] ?? '').toString(),
+      currentBssid: (j['current_bssid'] ?? '').toString(),
+      currentRssiDbm: (j['current_rssi_dbm'] as num?)?.toInt() ?? 0,
+      apSsid: (j['ap_ssid'] ?? '').toString(),
+      stateMsg: (j['state_msg'] ?? '-').toString(),
+      wpsScanResults: aps,
+    );
+  }
+}
+
 class FullServerSnapshot {
   final F9pStatusData status;
   final F9pConfigData config;
   final ServerInfoData server;
   final ExtNtripData extNtrip;
   final List<NtripClientData> clients;
+  final BoardWifiStatus? wifi;
 
   const FullServerSnapshot({
     required this.status,
@@ -331,6 +424,7 @@ class FullServerSnapshot {
     required this.server,
     required this.extNtrip,
     required this.clients,
+    this.wifi,
   });
 
   factory FullServerSnapshot.fromJson(Map<String, dynamic> j) {
@@ -343,12 +437,14 @@ class FullServerSnapshot {
         }
       }
     }
+    final rawWifi = j['wifi'];
     return FullServerSnapshot(
       status: F9pStatusData.fromJson((j['status'] as Map<String, dynamic>?) ?? {}),
       config: F9pConfigData.fromJson((j['config'] as Map<String, dynamic>?) ?? {}),
       server: ServerInfoData.fromJson((j['server'] as Map<String, dynamic>?) ?? {}),
       extNtrip: ExtNtripData.fromJson((j['ext_ntrip'] as Map<String, dynamic>?) ?? {}),
       clients: clients,
+      wifi: rawWifi is Map<String, dynamic> ? BoardWifiStatus.fromJson(rawWifi) : null,
     );
   }
 }

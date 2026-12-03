@@ -181,7 +181,9 @@ class MainActivity : FlutterActivity() {
         val chan = frequencyToChannel(freq)
         val rssi = sr.level
         val signalPct = ((rssi + 100) * 2).coerceIn(0, 100)
-        val security = parseCapabilities(sr.capabilities ?: "")
+        val caps = sr.capabilities ?: ""
+        val security = parseCapabilities(caps)
+        val wpsPbcActive = hasActiveWpsSelectedRegistrar(sr, caps)
         return mapOf(
             "ssid" to rawSsid,
             "bssid" to bssid,
@@ -190,8 +192,47 @@ class MainActivity : FlutterActivity() {
             "channel" to chan,
             "frequencyMhz" to freq,
             "security" to security,
-            "inUse" to (activeBssid.isNotEmpty() && bssid == activeBssid)
+            "inUse" to (activeBssid.isNotEmpty() && bssid == activeBssid),
+            "wpsPbcActive" to wpsPbcActive
         )
+    }
+
+    private fun hasActiveWpsSelectedRegistrar(sr: ScanResult, caps: String): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                for (ie in sr.informationElements) {
+                    // Vendor Specific IE (221) with Microsoft/WFA WPS OUI 00:50:F2:04
+                    if (ie.id == 221) {
+                        val buf = ie.bytes
+                        val data = ByteArray(buf.remaining())
+                        buf.get(data)
+                        if (data.size >= 8 &&
+                            (data[0].toInt() and 0xFF) == 0x00 &&
+                            (data[1].toInt() and 0xFF) == 0x50 &&
+                            (data[2].toInt() and 0xFF) == 0xF2 &&
+                            (data[3].toInt() and 0xFF) == 0x04
+                        ) {
+                            var off = 4
+                            while (off + 4 <= data.size) {
+                                val attrType = ((data[off].toInt() and 0xFF) shl 8) or
+                                    (data[off + 1].toInt() and 0xFF)
+                                val attrLen = ((data[off + 2].toInt() and 0xFF) shl 8) or
+                                    (data[off + 3].toInt() and 0xFF)
+                                off += 4
+                                if (off + attrLen > data.size) break
+                                // 0x1041 = Selected Registrar (1 byte: 0x01 means WPS PBC/PIN active!)
+                                if (attrType == 0x1041 && attrLen >= 1 && (data[off].toInt() and 0xFF) == 0x01) {
+                                    return true
+                                }
+                                off += attrLen
+                            }
+                        }
+                    }
+                }
+                return false
+            } catch (_: Exception) {}
+        }
+        return caps.uppercase().contains("[WPS]")
     }
 
     private fun frequencyToChannel(freqMhz: Int): Int {
