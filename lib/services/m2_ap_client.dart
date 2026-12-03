@@ -72,6 +72,24 @@ class M2ApClient {
 
   Uri _uri(String path) => Uri.parse('http://$host:$port$path');
 
+  static Uri buildManualBindUri({
+    required String devHost,
+    int devPort = 8000,
+    required String targetSsid,
+    bool keepExist = true,
+  }) {
+    return Uri(
+      scheme: 'http',
+      host: devHost,
+      port: devPort,
+      path: '/manual_bind',
+      queryParameters: {
+        'ssid': targetSsid,
+        'keep_exist': keepExist ? 'true' : 'false',
+      },
+    );
+  }
+
   Future<M2WifiInfo> fetchWifiInfo() async {
     final res = await http.get(_uri('/wifi_info')).timeout(timeout);
     if (res.statusCode != 200) {
@@ -84,14 +102,27 @@ class M2ApClient {
     return M2WifiInfo.fromJson(decoded);
   }
 
-  Future<M2ActionResult> startWpsPairing() async {
-    final res = await http.get(_uri('/wps')).timeout(const Duration(seconds: 15));
+  /// Bind a target M2 DEV board (e.g. 192.168.2.103:8000) to the current M2 AP SSID
+  /// using keep_exist=true so the M2 AP never rotates bind_id and existing devices stay connected.
+  Future<M2ActionResult> bindDevToSsid({
+    required String devHost,
+    int devPort = 8000,
+    required String targetSsid,
+    bool keepExist = true,
+  }) async {
+    final uri = buildManualBindUri(
+      devHost: devHost,
+      devPort: devPort,
+      targetSsid: targetSsid,
+      keepExist: keepExist,
+    );
+    final res = await http.get(uri).timeout(const Duration(seconds: 15));
     if (res.statusCode != 200) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
     final decoded = jsonDecode(res.body);
     if (decoded is! Map<String, dynamic>) {
-      throw Exception('Unexpected /wps payload');
+      throw Exception('Unexpected /manual_bind payload');
     }
     return M2ActionResult.fromJson(decoded);
   }

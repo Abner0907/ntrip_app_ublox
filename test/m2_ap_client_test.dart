@@ -28,12 +28,24 @@ void main() {
     expect(info.version, '2.1.0');
   });
 
-  test('M2ActionResult.fromJson parses /wps response accurately', () {
+  test('M2ActionResult.fromJson parses /manual_bind response accurately', () {
     final ok = M2ActionResult.fromJson({
       'success': true,
-      'message': 'M2_3fd00033_000005',
+      'message': 'Bound to M2_3fd00033_000005, switching to STA mode',
     });
     expect(ok.success, isTrue);
-    expect(ok.message, 'M2_3fd00033_000005');
+    expect(ok.message, contains('M2_3fd00033_000005'));
+  });
+
+  test('buildManualBindUri builds keep_exist=true URI cleanly', () {
+    final uri = M2ApClient.buildManualBindUri(
+      devHost: '192.168.2.103',
+      targetSsid: 'M2_3fd00033_000005',
+      keepExist: true,
+    );
+    expect(
+      uri.toString(),
+      'http://192.168.2.103:8000/manual_bind?ssid=M2_3fd00033_000005&keep_exist=true',
+    );
   });
 }
