@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/f9p_models.dart';
 import '../services/f9p_api_client.dart';
-import '../services/wifi_scanner_service.dart';
+import '../services/m2_ap_client.dart';
 import '../theme/app_theme.dart';
 
 class WifiScannerCard extends StatefulWidget {
@@ -22,22 +23,79 @@ class WifiScannerCard extends StatefulWidget {
 }
 
 class _WifiScannerCardState extends State<WifiScannerCard> {
-  final WifiScannerService _scanner = WifiScannerService();
+  static const _prefHostKey = 'm2_ap_host';
+  static const _prefPortKey = 'm2_ap_port';
 
-  bool _isBusy = false;
-  bool _isScanning = false;
-  bool _hasScanned = false;
-  bool _autoScan = false;
-  Timer? _autoScanTimer;
-  String? _bindingBssid;
+  final M2ApClient _m2Client = M2ApClient();
+  final TextEditingController _hostCtrl =
+      TextEditingController(text: '192.168.2.100');
+  final TextEditingController _portCtrl = TextEditingController(text: '8000');
+
+  bool _isLoading = false;
+  bool _isStartingWps = false;
+  bool _autoPoll = true;
+  Timer? _pollTimer;
+  M2WifiInfo? _m2Info;
   String? _errorMsg;
-  DateTime? _lastScanAt;
-  List<WifiNetworkInfo> _networks = const [];
+  String? _wpsNote;
+  DateTime? _lastUpdatedAt;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefsAndStart();
+  }
 
   @override
   void dispose() {
-    _autoScanTimer?.cancel();
+    _pollTimer?.cancel();
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadPrefsAndStart() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedHost = prefs.getString(_prefHostKey);
+      final savedPort = prefs.getInt(_prefPortKey);
+      if (savedHost != null && savedHost.isNotEmpty) {
+        _hostCtrl.text = savedHost;
+      }
+      if (savedPort != null && savedPort > 0) {
+        _portCtrl.text = savedPort.toString();
+      }
+    } catch (_) {}
+    _syncClientTarget();
+    await _refreshM2Info(silent: true);
+    _restartPollTimer();
+  }
+
+  void _syncClientTarget() {
+    final host = _hostCtrl.text.trim();
+    final port = int.tryParse(_portCtrl.text.trim()) ?? 8000;
+    _m2Client.host = host.isEmpty ? '192.168.2.100' : host;
+    _m2Client.port = port;
+  }
+
+  Future<void> _savePrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefHostKey, _m2Client.host);
+      await prefs.setInt(_prefPortKey, _m2Client.port);
+    } catch (_) {}
+  }
+
+  void _restartPollTimer() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    if (_autoPoll) {
+      _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        if (!_isLoading && !_isStartingWps) {
+          _refreshM2Info(silent: true);
+        }
+      });
+    }
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -59,142 +117,81 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
     );
   }
 
-  void _toggleAutoScan(bool enable) {
-    _autoScanTimer?.cancel();
-    _autoScanTimer = null;
-    setState(() => _autoScan = enable);
-    if (enable) {
-      _scanDevices(silent: true);
-      _autoScanTimer = Timer.periodic(const Duration(seconds: 6), (_) {
-        if (!_isScanning && !_isBusy) {
-          _scanDevices(silent: true);
+  Future<void> _refreshM2Info({bool silent = false}) async {
+    _syncClientTarget();
+    if (!silent) {
+      await _savePrefs();
+    }
+    if (_isLoading) return;
+    setState(() {
+      _isLoading = true;
+      if (!silent) _errorMsg = null;
+    });
+    try {
+      final info = await _m2Client.fetchWifiInfo();
+      if (!mounted) return;
+      final wasBinding = _m2Info?.isWpsBinding ?? false;
+      setState(() {
+        _m2Info = info;
+        _errorMsg = null;
+        _lastUpdatedAt = DateTime.now();
+        if (wasBinding && !info.isWpsBinding && info.connectedDevCnt > 0) {
+          _wpsNote =
+              'Pairing completed! ${info.connectedDevCnt} DEV device(s) connected to ${info.ssid}.';
         }
       });
-    }
-  }
-
-  Future<void> _scanDevices({bool silent = false}) async {
-    if (_isScanning) return;
-    setState(() {
-      _isScanning = true;
-      _errorMsg = null;
-    });
-    try {
-      final results = await _scanner.scan();
-      if (!mounted) return;
-      setState(() {
-        _networks = results;
-        _hasScanned = true;
-        _lastScanAt = DateTime.now();
-      });
       if (!silent) {
-        _showSnack(
-          results.isEmpty
-              ? 'Scan finished: no WPS-ready M2_* (WPA2) devices found'
-              : 'Found ${results.length} M2_* (WPA2) device(s)',
-        );
+        _showSnack('Connected to M2 AP (${info.mode} · ${info.ssid})');
       }
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _errorMsg = e.toString();
-        _hasScanned = true;
+        _errorMsg =
+            'Cannot reach M2 AP at http://${_m2Client.host}:${_m2Client.port}/wifi_info ($e)';
       });
       if (!silent) {
-        _showSnack('Wi-Fi scan failed: $e', isError: true);
+        _showSnack('M2 AP unreachable: $e', isError: true);
       }
     } finally {
       if (mounted) {
-        setState(() => _isScanning = false);
+        setState(() => _isLoading = false);
       }
     }
   }
 
-  Future<void> _wpsBindDevice(WifiNetworkInfo ap) async {
+  Future<void> _startM2ApWpsPairing() async {
+    _syncClientTarget();
+    await _savePrefs();
     setState(() {
-      _isBusy = true;
-      _bindingBssid = ap.bssid;
+      _isStartingWps = true;
       _errorMsg = null;
+      _wpsNote = null;
     });
     try {
-      await _scanner.wpsBind(ap);
+      final res = await _m2Client.startWpsPairing();
       if (!mounted) return;
-      _showSnack('WPS binding initiated for ${ap.displaySsid} (${ap.bssid})');
-      await Future.delayed(const Duration(seconds: 1));
-      await _scanDevices(silent: true);
-      await widget.onRefreshStatus();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _errorMsg = e.toString());
-      _showSnack('WPS bind failed: $e', isError: true);
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isBusy = false;
-          _bindingBssid = null;
-        });
-      }
-    }
-  }
-
-  Future<void> _disconnectDevice(WifiNetworkInfo ap) async {
-    setState(() {
-      _isBusy = true;
-      _errorMsg = null;
-    });
-    try {
-      await _scanner.disconnect(ap.ssid);
-      if (!mounted) return;
-      _showSnack('Disconnected from ${ap.displaySsid}');
-      await _scanDevices(silent: true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _errorMsg = e.toString());
-      _showSnack('Disconnect failed: $e', isError: true);
-    } finally {
-      if (mounted) {
-        setState(() => _isBusy = false);
-      }
-    }
-  }
-
-  Future<void> _clearBoardBinding() async {
-    setState(() {
-      _isBusy = true;
-      _errorMsg = null;
-    });
-    try {
-      final res = await widget.api.wifiAction('unbind');
-      if (!mounted) return;
-      if (res.ok) {
-        _showSnack('Cleared board Wi-Fi binding (board remains in STA Mode)');
+      if (res.success) {
+        final note =
+            'M2 AP WPS-PBC active (120s window)${res.message.isNotEmpty ? " on ${res.message}" : ""}. Press and hold the physical WPS button on the 103 DEV board to pair.';
+        setState(() => _wpsNote = note);
+        _showSnack('M2 AP entered WPS-PBC pairing mode');
+        await _refreshM2Info(silent: true);
         await widget.onRefreshStatus();
       } else {
-        final err = res.error ?? 'Unknown error';
+        final err =
+            res.message.isEmpty ? 'M2 AP rejected WPS request' : res.message;
         setState(() => _errorMsg = err);
         _showSnack(err, isError: true);
       }
     } catch (e) {
       if (!mounted) return;
-      setState(() => _errorMsg = e.toString());
-      _showSnack('Request failed: $e', isError: true);
+      setState(() => _errorMsg = 'M2 AP WPS request failed: $e');
+      _showSnack('M2 AP WPS request failed: $e', isError: true);
     } finally {
       if (mounted) {
-        setState(() => _isBusy = false);
+        setState(() => _isStartingWps = false);
       }
     }
-  }
-
-  Color _signalColor(int pct) {
-    if (pct >= 65) return AppColors.success;
-    if (pct >= 35) return AppColors.warning;
-    return AppColors.danger;
-  }
-
-  IconData _signalIcon(int pct) {
-    if (pct >= 70) return Icons.wifi;
-    if (pct >= 35) return Icons.wifi_2_bar;
-    return Icons.wifi_1_bar;
   }
 
   Widget _badge(String text, Color color) {
@@ -243,33 +240,28 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
     );
   }
 
-  String _formatScanTime(DateTime dt) {
+  String _formatTime(DateTime dt) {
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
   }
 
   @override
   Widget build(BuildContext context) {
-    final w = widget.boardWifi;
-    final bindActive = w?.bindModeActive ?? false;
-    final isBound = w?.bound ?? false;
-    final isConnecting = w?.wpsConnecting ?? false;
+    final info = _m2Info;
+    final isWps = info?.isWpsBinding ?? false;
 
-    String modeBadge = 'WPS Scanner Ready';
-    Color modeColor = AppColors.accentCyan;
-    if (w != null) {
-      if (isConnecting) {
-        modeBadge = 'WPS Binding...';
-        modeColor = AppColors.warning;
-      } else if (bindActive) {
-        modeBadge = 'WPS Bind Mode (AP)';
-        modeColor = AppColors.accentCyan;
-      } else if (isBound) {
-        modeBadge = 'STA Mode (Bound)';
-        modeColor = AppColors.success;
+    String statusBadge = 'M2 AP Offline';
+    Color statusColor = AppColors.muted;
+    if (info != null) {
+      if (isWps) {
+        statusBadge = 'M2 AP · WPS Pairing Active';
+        statusColor = AppColors.accentCyan;
+      } else if (info.connected || info.connectedDevCnt > 0) {
+        statusBadge = 'M2 AP · ${info.connectedDevCnt} DEV Connected';
+        statusColor = AppColors.success;
       } else {
-        modeBadge = 'STA Mode (Unbound)';
-        modeColor = AppColors.warning;
+        statusBadge = 'M2 AP · Ready (${info.state})';
+        statusColor = AppColors.warning;
       }
     }
 
@@ -277,7 +269,7 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
         side: BorderSide(
-          color: bindActive ? AppColors.accentCyan : AppColors.border,
+          color: isWps ? AppColors.accentCyan : AppColors.border,
           width: 1,
         ),
       ),
@@ -293,7 +285,7 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                 const SizedBox(width: 8),
                 const Expanded(
                   child: Text(
-                    '7. WPS Wi-Fi Scanner & Binding (M2_* WPA2)',
+                    '7. M2 AP WPS Pairing (Direct M2 AP -> DEV Link)',
                     style: TextStyle(
                       color: Color(0xFF60A5FA),
                       fontSize: 15,
@@ -301,102 +293,121 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                     ),
                   ),
                 ),
-                _badge(modeBadge, modeColor),
+                _badge(statusBadge, statusColor),
               ],
             ),
             const Divider(color: AppColors.border, height: 20),
             const Text(
-              'Press the physical WPS button on the target board to enter WPS AP pairing mode. Then scan below to discover WPS-ready M2_* (WPA2) devices and click "WPS Bind" to pair and switch back to STA mode.',
-              style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+              'Pairs the 103 M2 DEV board directly with your local M2 AP module (does NOT use phone/PC Wi-Fi):\n'
+              '1. Press and hold the physical WPS button on the 103 M2 DEV board until its LED flashes.\n'
+              '2. Click "Start M2 AP WPS Pairing" below to trigger WPS-PBC on the local M2 AP.\n'
+              '3. Once paired, 103 saves credentials to wpa.conf and stays permanently connected in STA Mode.',
+              style: TextStyle(color: AppColors.muted, fontSize: 12.5, height: 1.45),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
 
-            // Read-only Board Wi-Fi Status Box (when connected to board API)
-            if (w != null) ...[
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: AppColors.bg,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppColors.border),
-                ),
-                child: Column(
-                  children: [
-                    _kvRow('Board Wi-Fi Mode', w.mode, valueColor: modeColor),
-                    _kvRow(
-                      'Active SSID / BSSID',
-                      '${w.currentSsid.isEmpty ? "-" : w.currentSsid}${w.currentBssid.isNotEmpty ? " (${w.currentBssid})" : ""}',
+            // M2 AP Host / Port inputs
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SizedBox(
+                  width: 185,
+                  child: TextField(
+                    controller: _hostCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'M2 AP IP Address',
+                      hintText: '192.168.2.100',
+                      isDense: true,
                     ),
-                    if (w.currentRssiDbm != 0)
-                      _kvRow('STA Link Signal', '${w.currentRssiDbm} dBm',
-                          valueColor: AppColors.success),
-                    _kvRow('Status Message', w.stateMsg,
-                        valueColor: AppColors.accentCyan),
-                  ],
+                    onSubmitted: (_) => _refreshM2Info(),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 14),
-            ],
+                SizedBox(
+                  width: 95,
+                  child: TextField(
+                    controller: _portCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Port',
+                      hintText: '8000',
+                      isDense: true,
+                    ),
+                    onSubmitted: (_) => _refreshM2Info(),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _isLoading ? null : () => _refreshM2Info(),
+                  icon: _isLoading
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh, size: 17),
+                  label: const Text('Refresh M2 AP'),
+                ),
+                FilterChip(
+                  selected: _autoPoll,
+                  onSelected: (v) {
+                    setState(() => _autoPoll = v);
+                    _restartPollTimer();
+                  },
+                  avatar: Icon(
+                    _autoPoll ? Icons.sync : Icons.sync_disabled,
+                    size: 16,
+                    color: _autoPoll ? AppColors.accentCyan : AppColors.muted,
+                  ),
+                  label: const Text('Auto-Poll (3s)'),
+                  selectedColor: AppColors.accentCyan.withValues(alpha: 0.18),
+                  checkmarkColor: AppColors.accentCyan,
+                  side: BorderSide(
+                    color: _autoPoll ? AppColors.accentCyan : AppColors.border,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
 
-            // Scan & Control buttons (NO "Enter WPS Bind Mode" button — triggered by hardware button)
+            // Primary M2 AP WPS Pairing button
             Wrap(
               spacing: 10,
               runSpacing: 10,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 ElevatedButton.icon(
-                  onPressed: (_isScanning || _isBusy)
+                  onPressed: (_isStartingWps || isWps)
                       ? null
-                      : () => _scanDevices(),
+                      : _startM2ApWpsPairing,
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.accentCyan,
+                    backgroundColor: AppColors.success,
                     foregroundColor: AppColors.bg,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 11),
                   ),
-                  icon: _isScanning
+                  icon: (_isStartingWps || isWps)
                       ? const SizedBox(
-                          width: 14,
-                          height: 14,
+                          width: 15,
+                          height: 15,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
                             color: AppColors.bg,
                           ),
                         )
-                      : const Icon(Icons.radar, size: 17),
+                      : const Icon(Icons.wifi_protected_setup, size: 18),
                   label: Text(
-                    _isScanning ? 'Scanning WPS...' : 'Scan WPS Devices',
+                    _isStartingWps
+                        ? 'Starting M2 AP WPS...'
+                        : (isWps
+                            ? 'M2 AP WPS Pairing Active (Waiting for 103)...'
+                            : 'Start M2 AP WPS Pairing'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ),
-                FilterChip(
-                  selected: _autoScan,
-                  onSelected: _toggleAutoScan,
-                  avatar: Icon(
-                    _autoScan ? Icons.sync : Icons.sync_disabled,
-                    size: 16,
-                    color: _autoScan ? AppColors.accentCyan : AppColors.muted,
-                  ),
-                  label: const Text('Auto-Scan (6s)'),
-                  selectedColor: AppColors.accentCyan.withValues(alpha: 0.18),
-                  checkmarkColor: AppColors.accentCyan,
-                  side: BorderSide(
-                    color: _autoScan ? AppColors.accentCyan : AppColors.border,
-                  ),
-                ),
-                if (isBound)
-                  OutlinedButton.icon(
-                    onPressed: (_isBusy || isConnecting)
-                        ? null
-                        : _clearBoardBinding,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: AppColors.danger,
-                      side: const BorderSide(color: AppColors.danger),
-                    ),
-                    icon: const Icon(Icons.link_off, size: 16),
-                    label: const Text('Clear Binding'),
-                  ),
-                if (_lastScanAt != null)
+                if (_lastUpdatedAt != null)
                   Text(
-                    'Last scan: ${_formatScanTime(_lastScanAt!)} · ${_networks.length} found',
+                    'Updated: ${_formatTime(_lastUpdatedAt!)}',
                     style: const TextStyle(
                       color: AppColors.muted,
                       fontSize: 12,
@@ -405,6 +416,24 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                   ),
               ],
             ),
+
+            if (_wpsNote != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: AppColors.accentCyan.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: AppColors.accentCyan),
+                ),
+                child: Text(
+                  _wpsNote!,
+                  style: const TextStyle(
+                      color: AppColors.accentCyan, fontSize: 12.5),
+                ),
+              ),
+            ],
 
             if (_errorMsg != null) ...[
               const SizedBox(height: 12),
@@ -417,145 +446,62 @@ class _WifiScannerCardState extends State<WifiScannerCard> {
                   border: Border.all(color: AppColors.danger),
                 ),
                 child: Text(
-                  'Wi-Fi error: $_errorMsg',
+                  _errorMsg!,
                   style: const TextStyle(color: AppColors.danger, fontSize: 12.5),
                 ),
               ),
             ],
             const SizedBox(height: 14),
 
-            // Scan results table
-            if (!_hasScanned)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Center(
-                  child: Text(
-                    'Press the physical WPS button on the target device, then click "Scan WPS Devices".',
-                    style: TextStyle(color: AppColors.muted, fontSize: 12.5),
-                  ),
-                ),
-              )
-            else if (_networks.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Center(
-                  child: Text(
-                    'No WPS-ready M2_* (WPA2) devices found. Trigger the physical WPS button on the device and scan again.',
-                    style: TextStyle(color: AppColors.muted, fontSize: 12.5),
-                  ),
-                ),
-              )
-            else
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  headingTextStyle: const TextStyle(
-                    color: AppColors.muted,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 12.5,
-                  ),
-                  dataTextStyle: const TextStyle(
-                    color: AppColors.text,
-                    fontSize: 12.5,
-                    fontFamily: 'monospace',
-                  ),
-                  columns: const [
-                    DataColumn(label: Text('Action')),
-                    DataColumn(label: Text('Signal')),
-                    DataColumn(label: Text('SSID')),
-                    DataColumn(label: Text('BSSID (MAC)')),
-                    DataColumn(label: Text('Band / Ch')),
-                    DataColumn(label: Text('WPS / Security')),
-                  ],
-                  rows: _networks.map((ap) {
-                    final sigColor = _signalColor(ap.signalPercent);
-                    final isThisBinding = _bindingBssid == ap.bssid;
-                    return DataRow(
-                      cells: [
-                        DataCell(
-                          ap.inUse
-                              ? Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _badge('Connected', AppColors.success),
-                                    const SizedBox(width: 6),
-                                    IconButton(
-                                      tooltip: 'Disconnect',
-                                      onPressed: _isBusy
-                                          ? null
-                                          : () => _disconnectDevice(ap),
-                                      icon: const Icon(Icons.link_off,
-                                          size: 16, color: AppColors.danger),
-                                      visualDensity: VisualDensity.compact,
-                                    ),
-                                  ],
-                                )
-                              : ElevatedButton.icon(
-                                  onPressed: _isBusy
-                                      ? null
-                                      : () => _wpsBindDevice(ap),
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: AppColors.success,
-                                    foregroundColor: AppColors.bg,
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 10, vertical: 6),
-                                    visualDensity: VisualDensity.compact,
-                                  ),
-                                  icon: isThisBinding
-                                      ? const SizedBox(
-                                          width: 12,
-                                          height: 12,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: AppColors.bg,
-                                          ),
-                                        )
-                                      : const Icon(Icons.wifi_protected_setup,
-                                          size: 14),
-                                  label: Text(
-                                    isThisBinding ? 'Binding...' : 'WPS Bind',
-                                    style: const TextStyle(fontSize: 12),
-                                  ),
-                                ),
-                        ),
-                        DataCell(
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(_signalIcon(ap.signalPercent),
-                                  color: sigColor, size: 17),
-                              const SizedBox(width: 6),
-                              Text(
-                                '${ap.rssiDbm} dBm (${ap.signalPercent}%)',
-                                style: TextStyle(
-                                  color: sigColor,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            ap.displaySsid,
-                            style: const TextStyle(
-                              fontFamily: 'sans-serif',
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        DataCell(SelectableText(ap.bssid)),
-                        DataCell(Text('${ap.bandLabel} · CH ${ap.channel}')),
-                        DataCell(
-                          ap.wpsPbcActive
-                              ? _badge('WPS-PBC Active', AppColors.success)
-                              : Text(ap.security),
-                        ),
-                      ],
-                    );
-                  }).toList(),
-                ),
+            // Live M2 AP Status Panel
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.bg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppColors.border),
               ),
+              child: Column(
+                children: [
+                  _kvRow(
+                    'M2 AP Mode / State',
+                    info == null ? '-' : '${info.mode} / ${info.state}',
+                    valueColor: statusColor,
+                  ),
+                  _kvRow(
+                    'M2 AP SSID',
+                    info == null || info.ssid.isEmpty ? '-' : info.ssid,
+                  ),
+                  _kvRow(
+                    'Connected DEV Devices',
+                    info == null ? '-' : '${info.connectedDevCnt}',
+                    valueColor: (info?.connectedDevCnt ?? 0) > 0
+                        ? AppColors.success
+                        : AppColors.warning,
+                  ),
+                  _kvRow(
+                    'RF Frequency / Link Speed',
+                    info == null
+                        ? '-'
+                        : '${info.freqMhz} MHz · ${info.linkSpeedMbps} Mbps',
+                  ),
+                  _kvRow(
+                    'Link Signal (RSSI)',
+                    info == null || info.rssiDbm == 0
+                        ? '-'
+                        : '${info.rssiDbm} dBm',
+                    valueColor: (info?.rssiDbm ?? -100) >= -70
+                        ? AppColors.success
+                        : AppColors.warning,
+                  ),
+                  _kvRow(
+                    'M2 Firmware Version',
+                    info == null || info.version.isEmpty ? '-' : info.version,
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
