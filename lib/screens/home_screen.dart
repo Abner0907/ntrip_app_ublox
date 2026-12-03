@@ -5,6 +5,7 @@ import '../models/f9p_models.dart';
 import '../services/f9p_api_client.dart';
 import '../services/local_http_proxy.dart';
 import '../theme/app_theme.dart';
+import '../widgets/wifi_scanner_card.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -581,6 +582,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   label: 'Clients',
                 ),
+                const NavigationDestination(
+                  icon: Icon(Icons.wifi_find_outlined),
+                  selectedIcon: Icon(Icons.wifi_find),
+                  label: 'Wi-Fi',
+                ),
               ],
             ),
     );
@@ -716,6 +722,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 16),
               _buildClientsCard(),
+              const SizedBox(height: 16),
+              const WifiScannerCard(),
             ],
           ),
         ),
@@ -752,6 +760,10 @@ class _HomeScreenState extends State<HomeScreen> {
       SingleChildScrollView(
         padding: const EdgeInsets.all(12),
         child: _buildClientsCard(),
+      ),
+      const SingleChildScrollView(
+        padding: EdgeInsets.all(12),
+        child: WifiScannerCard(),
       ),
     ];
     return IndexedStack(index: _navIndex, children: pages);
